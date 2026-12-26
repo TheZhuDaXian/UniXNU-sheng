@@ -1,0 +1,146 @@
+name: Sheng root image (26C5035r)
+on:
+  push:
+    branches: [build/sheng-root-26c5035r]
+    paths: [.github/workflows/sheng-root.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sheng-root-26c5035r
+  cancel-in-progress: false
+
+jobs:
+  root:
+    if: github.repository == 'TheZhuDaXian/UniXNU-sheng'
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      UNIXNU_IPSW_JOBS: '8'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      AGE_RECIPIENT: age1n75230f6tuuweqq0sf3etd47xvfdldgagyl330k505759aa3vgsq9qsz3l
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5f4c6cc02a9e8c7616d0d56ffba5e57ffb1ca1ae
+          path: device
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ccd2dc1b4e25d518e007812f39ce375164c8cebe
+          path: UniXNU
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare macOS tools
+        run: |
+          set -euo pipefail
+          brew install age
+          brew install --formula blacktop/tap/ipsw
+          command -v ipsw age aea hdiutil
+          df -h .
+      - name: Build only the three root windows from the pinned Apple profile
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          args=(build userdata -D ../device --os macos-27)
+          python3 unixnu "${args[@]}" --dry-run
+          # The upstream generic flash hint would overwrite Android userdata.
+          python3 unixnu "${args[@]}" 2>&1 | sed '/fastboot flash userdata/d'
+      - name: Verify the image and encrypt five parts for the owner's computer
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, tomllib
+          P = pathlib.Path
+          profile = "macos-27.3-26C5035r"
+          pins = tomllib.loads((P("UniXNU/profiles/os") / profile / "profile.toml").read_text())["root"]
+          image, = P("UniXNU/out").rglob("userdata-root.img")
+          report = json.loads(image.with_suffix(".json").read_text())
+          size = image.stat().st_size
+          if size != 17466130432 or size != report["image_bytes"] or size + (91 << 30) > (120 << 30):
+              raise ValueError("Unexpected root size or Data/log overlap")
+          rows = report["windows"]
+          if [r["name"] for r in rows] != ["OS", "SystemOS", "App"] or report["objects"]:
+              raise ValueError("Unexpected layout")
+          for r in rows:
+              if r["sha256"] != pins[r["name"].lower() + "_image_sha256"]:
+                  raise ValueError("Image does not match the boot profile: " + r["name"])
+          # Only remove temporary IPSW files inside the disposable runner output tree.
+          for f in P("UniXNU/out").rglob("*.dmg*"):
+              if f.is_file() and "ipsw" in f.parts:
+                  f.unlink()
+          out = P("encrypted")
+          out.mkdir()
+          digest = hashlib.sha256()
+          with image.open("rb") as src:
+              if src.read(8) != b"SHNGROOT":
+                  raise ValueError("Bad root header")
+              src.seek(0)
+              for n in range(1, 6):
+                  count = min(3500 << 20, size - src.tell())
+                  if count <= 0:
+                      raise ValueError("Empty part")
+                  part = out / f"root-{n}.age"
+                  with subprocess.Popen(["age", "-r", os.environ["AGE_RECIPIENT"], "-o", str(part)], stdin=subprocess.PIPE) as proc:
+                      with proc.stdin as stream:
+                          while count:
+                              data = src.read(min(count, 8 << 20))
+                              if not data:
+                                  raise ValueError("Truncated input")
+                              digest.update(data)
+                              stream.write(data)
+                              count -= len(data)
+                      if proc.wait():
+                          raise RuntimeError("age failed")
+          if digest.hexdigest() != report["image_sha256"]:
+              raise ValueError("Root digest mismatch")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print("sheng 26C5035r · 5 encrypted parts · 17466130432 bytes before encryption", file=summary)
+              print("\nRoot SHA-256 `" + digest.hexdigest() + "`", file=summary)
+              print("\nKeep Android userdata intact. Offline image only. No device operations.", file=summary)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-26C5035r-part-1
+          path: encrypted/root-1.age
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-26C5035r-part-2
+          path: encrypted/root-2.age
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-26C5035r-part-3
+          path: encrypted/root-3.age
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-26C5035r-part-4
+          path: encrypted/root-4.age
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-26C5035r-part-5
+          path: encrypted/root-5.age
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
