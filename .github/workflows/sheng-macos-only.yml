@@ -1,0 +1,201 @@
+name: Sheng macOS-only partition kernel (12 GB)
+on:
+  push:
+    branches: [build/sheng-macos-only-12gb]
+    paths: [.github/workflows/sheng-macos-only.yml, .github/patches/sheng-macos-only.patch]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: sheng-macos-only-12gb
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.repository == 'TheZhuDaXian/UniXNU-sheng'
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      UNIXNU_IPSW_JOBS: '8'
+      UNIXNU_UNIQUE_CHIP_ID: '00000001'
+      UNIXNU_DATA_GIB: '90'
+      WORK: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+      SEED_SHA: '59599a7a5f9a35c1c6b038d72504adbecf6ae1199d5af5cacb371ae42ab123d1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ccd2dc1b4e25d518e007812f39ce375164c8cebe
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
+          path: NativeMetal
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+
+      - name: Apply the tested partition patch to the pinned ShengUfs checkout
+        working-directory: device/drivers/ShengUfs
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = d9cdb02ce0f9a601224612cbbc791dc71c101801
+          patchfile="$GITHUB_WORKSPACE/device/.github/patches/sheng-macos-only.patch"
+          git apply --check "$patchfile"
+          git apply "$patchfile"
+          test "$(git hash-object RootLayout.h)" = 8569ed16c7cb5ffce18acf3581756a7814069bec
+          test "$(git hash-object tests/RootLayout.cpp)" = 65d57553504035bafa27077393a4c75af7ff5cb4
+      - name: Restore the original installation seed from the package cache
+        uses: actions/cache/restore@v4
+        id: seed
+        with:
+          path: |
+            ${{ env.WORK }}/runtime/data.dbr
+            ${{ env.WORK }}/runtime/inputs.json
+          key: data-seed-v3-ae5ce162888ee3eb-macos-16k
+      - name: Fall back to the original installation artifact
+        if: steps.seed.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51793171104
+          name: installation-seed-macos-16k
+          path: ${{ env.WORK }}/runtime
+      - name: Require the same 90 GiB seed as the main build
+        run: |
+          set -euo pipefail
+          echo "$SEED_SHA  $WORK/runtime/data.dbr" | shasum -a 256 -c -
+          echo "29e86d8a929167416b59e38cf732238e1cf93feff82c41160ffc1312d31c59e8  $WORK/runtime/inputs.json" | shasum -a 256 -c -
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+          # Fail fast, naming the tool, before building.
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Exercise GPT selection and invalid layout rejection
+        working-directory: device/drivers/ShengUfs
+        run: |
+          set -euo pipefail
+          ssl="$(brew --prefix openssl@3)"
+          xcrun clang++ -std=c++17 -O2 -I"$ssl/include" tests/RootLayout.cpp -L"$ssl/lib" -lcrypto -o "$RUNNER_TEMP/test-layout"
+          "$RUNNER_TEMP/test-layout"
+      - name: Compile 12 GB, 16 KiB, macOS 26C5035r using the existing seed
+        working-directory: device
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scripts/package.sh --os macos --page-size 16k --ram 12gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng
+      - name: Verify compiled kernel and embedded installation seed
+        run: |
+          set -euo pipefail
+          test "$(git -C device/drivers/ShengUfs hash-object RootLayout.h)" = 8569ed16c7cb5ffce18acf3581756a7814069bec
+          mcopy -i "$WORK/payload/payload.img" ::/EFI/UniXNU/Payloads/scratch-data.img "$RUNNER_TEMP/seed-check.dbr"
+          echo "$SEED_SHA  $RUNNER_TEMP/seed-check.dbr" | shasum -a 256 -c -
+          mcopy -i "$WORK/payload/payload.img" ::/EFI/UniXNU/Payloads/kernel.macho "$RUNNER_TEMP/kernel-check"
+          cmp "$WORK/kernel/kernel.macho" "$RUNNER_TEMP/kernel-check"
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          work = Path(os.environ["WORK"])
+          meta = json.loads((work / "package.manifest.json").read_bytes())
+          if meta["device"] != "sheng" or meta["os_profile"] != "macos-27.3-26C5035r":
+              raise SystemExit("Wrong device or profile")
+          kernel = (work / "kernel/kernel.macho").read_bytes()
+          for marker in (b"no macos partition", b"duplicate macos partition", b"macos first block read"):
+              if marker not in kernel or marker.replace(b"macos", b"userdata") in kernel:
+                  raise SystemExit("Missing patch or stale kernel")
+          files = ["boot/boot-12gb.img", "payload/payload.img", "kernel/kernel.macho"]
+          sha = {f: hashlib.sha256((work / f).read_bytes()).hexdigest() for f in files}
+          for f, digest in sha.items():
+              key = "boot.img" if f.startswith("boot/") else Path(f).name
+              if meta["outputs"][key]["sha256"] != digest:
+                  raise SystemExit(f"Digest mismatch for {f}")
+          report = dict(partition="macos", fallback=False, data_gib=90, sha256=sha,
+                        seed_sha256=os.environ["SEED_SHA"], commit=os.environ["GITHUB_SHA"],
+                        hardware_tested=False)
+          (work / "dualboot-checks.json").write_text(json.dumps(report, indent=2))
+          print(json.dumps(report, indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: images-sheng-macos-only-16k-12gb
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            ${{ env.WORK }}/boot/boot-12gb.img
+            ${{ env.WORK }}/payload/payload.img
+            ${{ env.WORK }}/kernel/kernel.macho
+            ${{ env.WORK }}/package.manifest.json
+            ${{ env.WORK }}/dualboot-checks.json

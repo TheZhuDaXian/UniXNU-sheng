@@ -21,6 +21,11 @@ next_action = ["Compare the effective status output whenever a profile, source o
 
 [[area.evidence]]
 kind = "source"
+reference = ".github/workflows/sheng-macos-only.yml"
+result = "The separate 12 GB build applies .github/patches/sheng-macos-only.patch to ShengUfs d9cdb02. GPT lookup accepts only macos and does not fall back to Android userdata. The 26C5035r workflow reuses the original Data seed, runs host layout tests and checks the compiled kernel and payload. Hardware boot and Data initialization remain untested."
+
+[[area.evidence]]
+kind = "source"
 reference = "board.toml"
 result = "Enabled dpu-ubwc=2 and log-display=1 in macos-27.3-26C5035r kernel_args (900 B < 1000 B) on branch feat/ubwc-scanout-4."
 

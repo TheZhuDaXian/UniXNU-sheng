@@ -1,0 +1,122 @@
+diff --git a/RootLayout.h b/RootLayout.h
+index 82851d6..8569ed1 100644
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -56,7 +56,7 @@ static bool rootEntryUsed (const uint8_t *entry)
+   return used != 0;
+ }
+ 
+-// Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
++// Find only the dedicated "macos" partition in LUN 0's primary GPT. Never fall back to Android.
+ // manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
+ static bool findRootLayout (RootLayout *layout, const char **why)
+ {
+@@ -105,7 +105,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     *why = "GPT entries CRC";
+     return false;
+   }
+-  static const char wanted[] = "userdata";
++  static const char wanted[] = "macos";
+   bool found = false;
+   for (uint32_t index = 0; index < count; index++) {
+     const uint8_t *entry = gScratch + index * 128;
+@@ -131,7 +131,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     }
+     if (match) {
+       if (found) {
+-        *why = "duplicate userdata partition";
++        *why = "duplicate macos partition";
+         return false;
+       }
+       layout->userdataFirst = le64 (entry + 32);
+@@ -140,7 +140,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     }
+   }
+   if (!found || layout->userdataLast < layout->userdataFirst) {
+-    *why = "no userdata partition";
++    *why = "no macos partition";
+     return false;
+   }
+   gRootDiagnostic.first = layout->userdataFirst;
+@@ -148,7 +148,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+   gRootDiagnostic.stage = "root manifest";
+   // First block of the partition: manifest if the root image was flashed, ext4 otherwise.
+   if (hostRead4k (0, layout->userdataFirst, 1, gScratch) != kIOReturnSuccess) {
+-    *why = "userdata first block read";
++    *why = "macos first block read";
+     return false;
+   }
+   layout->magic0 = le32 (gScratch);
+diff --git a/tests/RootLayout.cpp b/tests/RootLayout.cpp
+index 37fc89d..65d5755 100644
+--- a/tests/RootLayout.cpp
++++ b/tests/RootLayout.cpp
+@@ -24,6 +24,9 @@ static IOReturn hostRead4k(uint8_t,uint64_t lba,uint32_t blocks,void *out) {
+   else { assert(false); }
+   return 0;
+ }
++#ifdef _WIN32
++#define bzero(p,n) memset((p),0,(n))
++#endif
+ #include "../RootLayout.h"
+ static void put32(uint8_t *p,uint32_t v) { for(unsigned i=0;i<4;++i)p[i]=uint8_t(v>>(i*8)); }
+ static void put64(uint8_t *p,uint64_t v) { for(unsigned i=0;i<8;++i)p[i]=uint8_t(v>>(i*8)); }
+@@ -39,7 +42,7 @@ static void fixture() {
+   put64(header+24,1);put64(header+32,511);put64(header+40,6);put64(header+48,506);
+   put64(header+72,2);put32(header+80,32);put32(header+84,128);
+   entries[0]=1; entries[16]=2;put64(entries+32,8);put64(entries+40,506);
+-  for(unsigned i=0;i<8;++i)entries[56+2*i]="userdata"[i];
++  for(unsigned i=0;i<5;++i)entries[56+2*i]="macos"[i];
+   memcpy(manifest,"SHNGROOT",8);put32(manifest+8,1);put32(manifest+12,2);put64(manifest+16,65536);
+   for(unsigned i=0;i<2;++i) {
+     uint8_t *e=manifest+24+i*128;strcpy(reinterpret_cast<char *>(e),i?"SystemOS":"OS");
+@@ -56,6 +59,49 @@ static void expect(const std::function<void()> &change,bool gpt,uint32_t status,
+ int main(int argc,char **argv) {
+   assert(rootCrc32(reinterpret_cast<const uint8_t *>("123456789"),9)==0xcbf43926);
+   expect([]{},true,0);
++  // The read stub asserts on any attempt to fetch the Android partition's contents.
++  auto label=[](uint8_t *entry,const char *name) {
++    memset(entry+56,0,72);
++    for(unsigned i=0;name[i];++i)entry[56+2*i]=name[i];
++  };
++  for (auto other : {"userdata","unixnu","macos2","MACOS"}) {
++    expect([&]{label(entries,other);},false,0);
++    assert(reads==2);
++  }
++  for (unsigned first=0;first<2;first++) {
++    fixture();
++    memcpy(entries+128,entries,128);
++    auto android=entries+first*128;
++    auto apple=entries+(1-first)*128;
++    label(android,"userdata");put64(android+40,100);
++    userdata=101;put64(apple+32,userdata);checksums();
++    RootLayout layout;const char *why=nullptr;
++    assert(findRootLayout(&layout,&why) && layout.manifestStatus==0);
++    assert(layout.userdataFirst==101 && layout.userdataLast==506 && reads==3);
++    manifest[0]^=1;
++    assert(findRootLayout(&layout,&why) && layout.manifestStatus!=0 && reads==6);
++  }
++  {
++    // Simulate a 120 GiB GPT entry and the three confirmed 26C5035r window sizes.
++    fixture();
++    const uint64_t end=userdata+(120ULL<<18)-1;
++    put64(header+32,end+5); put64(header+48,end); put64(entries+40,end);
++    const char *names[]={"OS","SystemOS","App"};
++    uint64_t sizes[]={14493417472ULL,2917138432ULL,54525952ULL};
++    uint64_t pos=1ULL<<20;
++    put32(manifest+12,3);
++    for(unsigned i=0;i<3;++i) {
++      auto p=manifest+24+i*128;
++      memset(p,0,128);strcpy(reinterpret_cast<char *>(p),names[i]);
++      put64(p+32,pos);put64(p+40,sizes[i]);put32(p+48,512);put32(p+52,1);
++      pos+=sizes[i];
++    }
++    put64(manifest+16,pos);checksums();
++    RootLayout layout;const char *why=nullptr;
++    assert(findRootLayout(&layout,&why) && layout.manifestStatus==0 && layout.windows==3);
++    assert(layout.imageBytes==17466130432ULL && layout.imageBytes+(91ULL<<30)<(120ULL<<30));
++    puts("PASS: macos only, no userdata fallback, both GPT orders, 120 GiB synthetic layout");
++  }
+   expect([]{header[16]^=1;},false,0,false);
+   expect([]{entries[16]^=1;},false,0,false);
+   expect([]{put32(header+12,4097);},false,0);
