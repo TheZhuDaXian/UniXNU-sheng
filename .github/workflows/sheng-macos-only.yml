@@ -164,7 +164,6 @@ jobs:
           mcopy -i "$WORK/payload/payload.img" ::/EFI/UniXNU/Payloads/scratch-data.img "$RUNNER_TEMP/seed-check.dbr"
           echo "$SEED_SHA  $RUNNER_TEMP/seed-check.dbr" | shasum -a 256 -c -
           mcopy -i "$WORK/payload/payload.img" ::/EFI/UniXNU/Payloads/kernel.macho "$RUNNER_TEMP/kernel-check"
-          cmp "$WORK/kernel/kernel.macho" "$RUNNER_TEMP/kernel-check"
           python3 - <<'PY'
           import hashlib, json, os
           from pathlib import Path
@@ -172,19 +171,27 @@ jobs:
           meta = json.loads((work / "package.manifest.json").read_bytes())
           if meta["device"] != "sheng" or meta["os_profile"] != "macos-27.3-26C5035r":
               raise SystemExit("Wrong device or profile")
-          kernel = (work / "kernel/kernel.macho").read_bytes()
-          for marker in (b"no macos partition", b"duplicate macos partition", b"macos first block read"):
-              if marker not in kernel or marker.replace(b"macos", b"userdata") in kernel:
-                  raise SystemExit("Missing patch or stale kernel")
+          # UniXNU adds boot probes and seals the staged kernel after prelinking.
+          payload = json.loads((work / "payload/payload.json").read_bytes())
+          for file, field in [(work / "kernel/kernel.macho", "kernel_sha256"),
+                              (Path(os.environ["RUNNER_TEMP"]) / "kernel-check", "payload_kernel_sha256")]:
+              kernel = file.read_bytes()
+              if hashlib.sha256(kernel).hexdigest() != payload[field]:
+                  raise SystemExit(f"Kernel digest mismatch for {field}")
+              for marker in (b"no macos partition", b"duplicate macos partition", b"macos first block read"):
+                  if marker not in kernel or marker.replace(b"macos", b"userdata") in kernel:
+                      raise SystemExit(f"Missing patch or stale kernel in {field}")
           files = ["boot/boot-12gb.img", "payload/payload.img", "kernel/kernel.macho"]
           sha = {f: hashlib.sha256((work / f).read_bytes()).hexdigest() for f in files}
+          if sha["payload/payload.img"] != payload["payload_sha256"] or payload["data_ramdisk_sha256"] != os.environ["SEED_SHA"]:
+              raise SystemExit("Payload or Data seed mismatch")
           for f, digest in sha.items():
               key = "boot.img" if f.startswith("boot/") else Path(f).name
               if meta["outputs"][key]["sha256"] != digest:
                   raise SystemExit(f"Digest mismatch for {f}")
           report = dict(partition="macos", fallback=False, data_gib=90, sha256=sha,
                         seed_sha256=os.environ["SEED_SHA"], commit=os.environ["GITHUB_SHA"],
-                        hardware_tested=False)
+                        payload_kernel_sha256=payload["payload_kernel_sha256"], hardware_tested=False)
           (work / "dualboot-checks.json").write_text(json.dumps(report, indent=2))
           print(json.dumps(report, indent=2))
           PY
@@ -196,6 +203,7 @@ jobs:
           path: |
             ${{ env.WORK }}/boot/boot-12gb.img
             ${{ env.WORK }}/payload/payload.img
+            ${{ env.WORK }}/payload/payload.json
             ${{ env.WORK }}/kernel/kernel.macho
             ${{ env.WORK }}/package.manifest.json
             ${{ env.WORK }}/dualboot-checks.json
