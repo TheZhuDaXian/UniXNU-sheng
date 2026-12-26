@@ -21,6 +21,11 @@ next_action = ["Compare the effective status output whenever a profile, source o
 
 [[area.evidence]]
 kind = "source"
+reference = ".github/workflows/sheng-root.yml"
+result = "The independent macOS 27.3 (26C5035r) root build pairs device 5f4c6cc with core ccd2dc1, verifies OS, SystemOS and App hashes and emits five age-encrypted artifacts for the configured recipient. The local IPSW dry run selected all three components. The 120 GiB layout with 90 GiB Data is a planning budget only. No device is written or tested."
+
+[[area.evidence]]
+kind = "source"
 reference = "board.toml"
 result = "Enabled dpu-ubwc=2 and log-display=1 in macos-27.3-26C5035r kernel_args (900 B < 1000 B) on branch feat/ubwc-scanout-4."
 
